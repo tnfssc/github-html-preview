@@ -414,6 +414,8 @@ async function fetchDiffComparison(
   }
   const embedded = parseEmbeddedPullComparison(route);
   if (embedded) return embedded;
+  const classic = parseClassicPullComparison(route);
+  if (classic) return classic;
   const url = `https://api.github.com/repos/${encodeURIComponent(route.owner)}/${encodeURIComponent(route.repo)}/pulls/${route.pullNumber}`;
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
@@ -424,13 +426,24 @@ async function fetchDiffComparison(
     repo: route.repo,
     pull: route.pullNumber,
   });
-  const response = await fetchWithRetry(url, {
-    signal,
-    credentials: 'omit',
-    redirect: 'error',
-    referrerPolicy: 'no-referrer',
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetchWithRetry(url, {
+      signal,
+      credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+      headers,
+    });
+  } catch (error) {
+    if (signal.aborted) throw error;
+    const sessionFallback = parseEmbeddedPullComparison(
+      route,
+      await getSessionPullChangesRoute(routeState),
+    );
+    if (sessionFallback) return sessionFallback;
+    throw error;
+  }
   if (!response.ok) {
     const embedded = parseEmbeddedPullComparison(
       route,
@@ -715,6 +728,171 @@ function parseEmbeddedPullComparison(
       privateRepo: true,
     },
   };
+}
+
+function parseClassicPullComparison(
+  route: Extract<HtmlDiffRoute, { kind: 'pull' }>,
+  root: ParentNode = document,
+): DiffComparison | null {
+  const shas = extractClassicPullShas(route, root);
+  if (!shas) return null;
+  const headRepo = extractClassicPullHeadRepo(shas.headSha, root);
+  if (!headRepo) return null;
+  const publicMeta = root
+    .querySelector('meta[name="octolytics-dimension-repository_public"]')
+    ?.getAttribute('content');
+  const privateRepo = publicMeta !== 'true';
+  return {
+    base: {
+      owner: route.owner,
+      repo: route.repo,
+      sha: shas.baseSha,
+      privateRepo,
+    },
+    head: {
+      owner: headRepo.owner,
+      repo: headRepo.repo,
+      sha: shas.headSha,
+      privateRepo,
+    },
+  };
+}
+
+function extractClassicPullShas(
+  route: Extract<HtmlDiffRoute, { kind: 'pull' }>,
+  root: ParentNode,
+): { baseSha: string; headSha: string } | null {
+  const ownerLower = route.owner.toLowerCase();
+  const repoLower = route.repo.toLowerCase();
+  const matchesPullRepo = (pathname: string, suffix: string): boolean => {
+    const parts = pathname.split('/').filter(Boolean);
+    if (parts.length < 4) return false;
+    try {
+      return (
+        decodeURIComponent(parts[0]).toLowerCase() === ownerLower &&
+        decodeURIComponent(parts[1]).toLowerCase() === repoLower &&
+        parts.slice(2).join('/') === suffix
+      );
+    } catch {
+      return false;
+    }
+  };
+  const validSha = (value: string | null): value is string =>
+    typeof value === 'string' && /^[0-9a-f]{40}$/i.test(value);
+
+  for (const element of root.querySelectorAll('[data-url*="show_partial_comparison"]')) {
+    const rawUrl = element.getAttribute('data-url');
+    if (!rawUrl) continue;
+    try {
+      const parsed = new URL(rawUrl, location.origin);
+      if (
+        !matchesPullRepo(
+          parsed.pathname,
+          `pull/${route.pullNumber}/show_partial_comparison`,
+        )
+      ) {
+        continue;
+      }
+      const baseSha =
+        parsed.searchParams.get('base_commit_oid') ??
+        parsed.searchParams.get('start_commit_oid');
+      const headSha = parsed.searchParams.get('end_commit_oid');
+      if (validSha(baseSha) && validSha(headSha)) {
+        return { baseSha, headSha };
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  for (const fragment of root.querySelectorAll('include-fragment[src*="show_toc"]')) {
+    const rawUrl = fragment.getAttribute('src');
+    if (!rawUrl) continue;
+    try {
+      const parsed = new URL(rawUrl, location.origin);
+      if (
+        !matchesPullRepo(parsed.pathname, `pull/${route.pullNumber}/show_toc`)
+      ) {
+        continue;
+      }
+      const baseSha =
+        parsed.searchParams.get('base_sha') ?? parsed.searchParams.get('sha1');
+      const headSha = parsed.searchParams.get('sha2');
+      if (validSha(baseSha) && validSha(headSha)) {
+        return { baseSha, headSha };
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  for (const form of root.querySelectorAll('form[action*="/diffs/"]')) {
+    const rawUrl = form.getAttribute('action');
+    if (!rawUrl) continue;
+    try {
+      const parsed = new URL(rawUrl, location.origin);
+      const parts = parsed.pathname.split('/').filter(Boolean);
+      if (
+        parts.length < 3 ||
+        decodeURIComponent(parts[0]).toLowerCase() !== ownerLower ||
+        decodeURIComponent(parts[1]).toLowerCase() !== repoLower ||
+        parts[2] !== 'diffs' ||
+        parsed.searchParams.get('pull_number') !== route.pullNumber
+      ) {
+        continue;
+      }
+      const baseSha =
+        parsed.searchParams.get('base_sha') ?? parsed.searchParams.get('sha1');
+      const headSha = parsed.searchParams.get('sha2');
+      if (validSha(baseSha) && validSha(headSha)) {
+        return { baseSha, headSha };
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  return null;
+}
+
+function extractClassicPullHeadRepo(
+  headSha: string,
+  root: ParentNode,
+): { owner: string; repo: string } | null {
+  const expectedSha = headSha.toLowerCase();
+  for (const link of root.querySelectorAll<HTMLAnchorElement>(
+    'a[href*="/blob/"]',
+  )) {
+    const href = link.getAttribute('href');
+    if (!href) continue;
+    try {
+      const parsed = parseBlobUrl(new URL(href, location.origin));
+      if (parsed && parsed.ref.toLowerCase() === expectedSha) {
+        return { owner: parsed.owner, repo: parsed.repo };
+      }
+    } catch {
+      continue;
+    }
+  }
+  for (const link of root.querySelectorAll<HTMLAnchorElement>(
+    '.head-ref a[href]',
+  )) {
+    const href = link.getAttribute('href');
+    if (!href) continue;
+    try {
+      const parsed = new URL(href, location.origin);
+      const match = /^\/([^/]+)\/([^/]+)\/tree\//i.exec(parsed.pathname);
+      if (match) {
+        return {
+          owner: decodeURIComponent(match[1]),
+          repo: decodeURIComponent(match[2]),
+        };
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
 }
 
 function readEmbeddedPullChangesRoute(
@@ -1962,13 +2140,26 @@ async function fetchDiffFiles(
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
   };
-  const response = await fetchWithRetry(url, {
-    signal,
-    credentials: 'omit',
-    redirect: 'error',
-    referrerPolicy: 'no-referrer',
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetchWithRetry(url, {
+      signal,
+      credentials: 'omit',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+      headers,
+    });
+  } catch (error) {
+    if (signal.aborted) throw error;
+    const embedded =
+      route.kind === 'pull'
+        ? parseEmbeddedPullFiles(await getSessionPullChangesRoute(routeState))
+        : route.kind === 'commit'
+          ? parseEmbeddedCommitFiles()
+          : [];
+    if (embedded.length > 0) return embedded;
+    throw error;
+  }
   if (!response.ok) {
     const embedded =
       route.kind === 'pull'

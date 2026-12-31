@@ -101,6 +101,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup?.(); cleanup = undefined;
   listeners.splice(0).forEach((remove) => remove());
+  document.head.innerHTML = '';
   vi.useRealTimers(); vi.clearAllMocks(); vi.unstubAllGlobals();
 });
 
@@ -240,4 +241,77 @@ it('Retry is card-local, pins base/head commits, and leaves another preview in f
   pending.resolve({ text: '<h1>Other</h1>', authenticated: false }); await settle();
   expect(document.querySelectorAll('.gh-html-preview-pr-rich iframe')).toHaveLength(4);
   expect(mocks.fetchMetadata).not.toHaveBeenCalled();
+});
+
+it('resolves classic PR base and fork head SHAs from the DOM without calling api.github.com', async () => {
+  history.replaceState(null, '', '/octo/demo/pull/846/files');
+  document.head.innerHTML = '<meta name="octolytics-dimension-repository_public" content="true" />';
+  document.body.innerHTML = `
+    <span class="head-ref"><a href="/forker/demo/tree/feature">forker:feature</a></span>
+    <div data-url="/octo/demo/pull/846/show_partial_comparison?base_commit_oid=${baseSha}&amp;end_commit_oid=${headSha}"></div>
+    <div id="files">
+      <div class="file" data-path="index.html">
+        <div class="file-header"><div class="file-actions"></div></div>
+        <div class="js-file-content">code</div>
+      </div>
+    </div>
+  `;
+  await mount();
+  expect(mocks.fetchMetadata).not.toHaveBeenCalled();
+  expect(panel().querySelectorAll('iframe')).toHaveLength(2);
+  expect(mocks.fetchFile.mock.calls.map(([ref, , opts]) => ({
+    owner: ref.owner,
+    repo: ref.repo,
+    ref: ref.ref,
+    privateRepo: opts.privateRepo,
+  }))).toEqual([
+    { owner: 'octo', repo: 'demo', ref: baseSha, privateRepo: false },
+    { owner: 'forker', repo: 'demo', ref: headSha, privateRepo: false },
+  ]);
+});
+
+it('ignores stale classic PR DOM from another PR and falls back to session changes when api.github.com throws', async () => {
+  history.replaceState(null, '', '/octo/demo/pull/99/files');
+  document.head.innerHTML = '';
+  document.body.innerHTML = `
+    <span class="head-ref"><a href="/forker/demo/tree/feature">forker:feature</a></span>
+    <div data-url="/octo/demo/pull/846/show_partial_comparison?base_commit_oid=${'c'.repeat(40)}&amp;end_commit_oid=${'d'.repeat(40)}"></div>
+    <div id="files">
+      <div class="file" data-path="index.html">
+        <div class="file-header"><div class="file-actions"></div></div>
+        <div class="js-file-content">code</div>
+      </div>
+    </div>
+  `;
+  const embeddedJson = JSON.stringify({
+    payload: {
+      pullRequestsChangesRoute: {
+        pullRequest: {
+          number: 99,
+          comparison: { baseOid: baseSha, headOid: headSha },
+          headRepositoryOwnerLogin: 'octo',
+          headRepositoryName: 'demo',
+        },
+        diffContents: [{ path: 'index.html', status: 'MODIFIED' }],
+      },
+    },
+  });
+  mocks.fetchMetadata.mockImplementation((url: string) => {
+    if (url.startsWith('https://api.github.com/')) {
+      return Promise.reject(new TypeError('Failed to fetch'));
+    }
+    return Promise.resolve({
+      ok: true,
+      url: 'https://github.com/octo/demo/pull/99/changes',
+      text: async () =>
+        `<html><body><script data-target="react-app.embeddedData">${embeddedJson}</script></body></html>`,
+    });
+  });
+  await mount();
+  expect(mocks.fetchMetadata).toHaveBeenCalledTimes(2);
+  expect(panel().querySelectorAll('iframe')).toHaveLength(2);
+  expect(mocks.fetchFile.mock.calls.map(([ref]) => ref.ref)).toEqual([
+    baseSha,
+    headSha,
+  ]);
 });

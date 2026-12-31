@@ -133,7 +133,7 @@ test('preview annotations render pins, popovers, deep links, and propose flow', 
   test.setTimeout(120_000);
   const { context, page } = await launchWithExtension();
   try {
-    await page.route('**/*', async (route) => {
+    await context.route('**/*', async (route) => {
       const url = route.request().url();
       const protocol = new URL(url).protocol;
       if (protocol === 'chrome-extension:') {
@@ -293,6 +293,7 @@ test('preview annotations render pins, popovers, deep links, and propose flow', 
     ]);
     expect(commentTab.url()).toContain(`#${anchoredCommentId}`);
     await commentTab.close();
+    await page.bringToFront();
 
     // 3. Anchors only land on their own file: the guide preview shows the
     //    guide pin anchored to its blockquote.
@@ -319,7 +320,9 @@ test('preview annotations render pins, popovers, deep links, and propose flow', 
       exact: true,
     });
     await expect(proposeButton).toBeVisible({ timeout: liveTimeout });
-    await proposeButton.click();
+    // dispatchEvent: cross-origin sandbox OOPIF clicks right after closing a
+    // popup tab can be absorbed by Chromium's focus transition.
+    await proposeButton.dispatchEvent('click');
     const composer = page.locator('.gh-html-preview-anchor-composer');
     await expect(composer).toBeVisible({ timeout: liveTimeout });
     await expect(composer).toContainText(
@@ -332,6 +335,7 @@ test('preview annotations render pins, popovers, deep links, and propose flow', 
     ]);
     expect(composeTab.url()).toContain('#ghp-compose-');
     await composeTab.close();
+    await page.bringToFront();
 
     // 5. Conversation page shows a jump button on the anchored comment.
     await page.goto(prConversationUrl, {
@@ -353,7 +357,7 @@ test('preview annotations render pins, popovers, deep links, and propose flow', 
       .getByRole('tab', { name: 'Preview' })
       .first();
     await expect(previewTabAgain).toBeVisible({ timeout: liveTimeout });
-    await previewTabAgain.click();
+    await previewTabAgain.dispatchEvent('click');
     const frameAgain = page.frameLocator('iframe[title*="docs/index.html"]');
     const focused = frameAgain
       .locator('p', {

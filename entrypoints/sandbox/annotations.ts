@@ -7,8 +7,8 @@ import {
   ANCHORS_REQUEST_MESSAGE,
   type AnchoredComment,
   type PreviewAnchor,
-} from '@/utils/annotations';
-import { debugLog } from '@/utils/debug';
+} from '../../utils/annotations';
+import { debugLog } from '../../utils/debug';
 
 const BLOCK_TAGS: Record<string, true> = {
   P: true,
@@ -131,6 +131,7 @@ let layoutScheduled = false;
 let pendingFocusId: string | null = null;
 let appliedFocusId: string | null = null;
 let anchorsSignature = '';
+let rendered = false;
 
 function post(message: Record<string, unknown>): void {
   if (!channel) return;
@@ -242,6 +243,7 @@ function scheduleLayout(): void {
 }
 
 function rebuildPins(): void {
+  if (!rendered) return;
   const host = ensureLayer();
   if (!host) return;
   host.replaceChildren();
@@ -294,6 +296,10 @@ function rebuildPins(): void {
 }
 
 function focusAnchor(id: string): void {
+  if (!rendered) {
+    pendingFocusId = id;
+    return;
+  }
   const comment = comments.find((entry) => entry.id === id);
   if (!comment || !document.body) {
     pendingFocusId = id;
@@ -398,6 +404,7 @@ function proposeSelection(): void {
 }
 
 function onMouseUp(): void {
+  if (!rendered) return;
   globalThis.setTimeout(() => {
     const selection = window.getSelection();
     if (
@@ -449,14 +456,14 @@ function onMessage(event: MessageEvent<unknown>): void {
     if (signature !== anchorsSignature) {
       anchorsSignature = signature;
       comments = next;
-      rebuildPins();
-    } else if (pendingFocusId) {
+      if (rendered) rebuildPins();
+    } else if (rendered && pendingFocusId) {
       focusAnchor(pendingFocusId);
     }
     return;
   }
   if (data.kind === ANCHOR_FOCUS_MESSAGE && typeof data.id === 'string') {
-    if (data.id === appliedFocusId) return;
+    if (rendered && data.id === appliedFocusId) return;
     focusAnchor(data.id);
   }
 }
@@ -481,6 +488,7 @@ export function installAnnotations(nextChannel: string): void {
 }
 
 export function notifyAnnotationsRendered(): void {
+  rendered = true;
   layer = null;
   proposeButton = null;
   appliedFocusId = null;
